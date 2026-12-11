@@ -1694,7 +1694,7 @@ subroutine ptmass_create(nptmass,npart,itest,xyzh,pxyzu,fxyzu,fext,divcurlv,pote
     if (nacc <= 0) call fatal('ptmass_create',' created ptmass but failed to accrete anything')
     nptmass = new_nptmass
     ! link the new sink to nothing (waiting for age > tseeds)
-    if (icreate_sinks == 2) call new_core(nptmass,xyzmh_ptmass,h_acc)
+    if (icreate_sinks == 2) call new_core(nptmass,xyzmh_ptmass)
     !
     ! open new file to track new sink particle details & and update all sink-tracking files;
     ! fxyz_ptmass, fxyz_ptmass_sinksink are total force on sinks and sink-sink forces.
@@ -1941,10 +1941,14 @@ end subroutine set_integration_precision
 !+
 !-----------------------------------------------------------------------
 subroutine init_ptmass(nptmass,logfile)
+ use ptmass_frag, only:allocate_frag,sf_frag
  integer,          intent(in) :: nptmass
  character(len=*), intent(in) :: logfile
  integer                      :: i,idot
  character(len=150)           :: filename
+
+ !-- stack of the fragments inside the cores (needed on every thread)
+ if (icreate_sinks == 2 .and. sf_frag == 2) call allocate_frag()
 
  if (.not. write_files) return
  if (id /= master) return ! only do this on master thread
@@ -2008,9 +2012,11 @@ end subroutine init_ptmass
 !+
 !-----------------------------------------------------------------------
 subroutine finish_ptmass(nptmass)
+ use ptmass_frag, only:deallocate_frag
  integer, intent(in) :: nptmass
 
  call pt_close_sinkev(nptmass)
+ call deallocate_frag()
 
 end subroutine finish_ptmass
 !-----------------------------------------------------------------------

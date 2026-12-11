@@ -20,11 +20,12 @@ module ptmass_frag
 ! Runtime_parameters: sf_frag
 !
 ! Dependencies:
-
+ use dim, only:maxptmass
  implicit none
 
  public :: ptmass_create_seeds,ptmass_create_stars
  public :: ptmass_check_stars,ptmass_merge_release,new_core
+ public :: allocate_frag,deallocate_frag
 
  private
  integer, public :: sf_frag=1                 ! fragmentation flag
@@ -42,23 +43,24 @@ module ptmass_frag
  real, public :: qratio
 
  real,   allocatable :: phi_lut(:)      ! frag rate look up table (only depend on local condition: rho and R)
- real,   allocatable :: stack_frag(:,:) ! stack of the living fragments into sink particles (if overflow then wrap up)
- integer             :: ihead = 0
+ real,   allocatable :: stack_frag(:,:) ! stack of the fragments (fragdim,maxfrag), one column per fragment;
+ ! dead fragments (share == 0) are removed by compact_stack,
+ integer             :: ihead = 0       ! last occupied column of the stack
 
- integer             :: imass   = 1
- integer             :: iradius = 2
- integer             :: iclock  = 3
- integer             :: ialarm  = 4
- integer             :: ishare  = 5
- integer             :: iffrate = 6
- integer             :: icore   = 7
- integer             :: fragdim = 7
+ integer             :: ilnR    = 1
+ integer             :: iclock  = 2
+ integer             :: ialarm  = 3
+ integer             :: ishare  = 4
+ integer             :: iffrate = 5
+ integer             :: icore   = 6
+ integer             :: fragdim = 6
 
 
  integer             :: ncores
- integer             :: nfrags
+ integer             :: nfrags = 0         ! number of living fragments
+ integer, public     :: maxfrag = 0        ! capacity of the stack (0: maxptmass at allocation)
 
- logical, public :: merge_release_sort = .true.
+ logical, public     :: merge_release_sort = .true.
 
 contains
 
@@ -68,34 +70,39 @@ contains
 !+
 !-------------------------------------------------------------------------
 subroutine evolve_cascade(dt,xyzmh_ptmass)
- use part, only:imacc
  real, intent(in) :: dt,xyzmh_ptmass(:,:)
  real    :: mi,frag(fragdim)
- real    :: mi1,mi2,q,dm
- integer :: i,ic1,ic2
+ real    :: s1,s2
+ integer :: i,k,icorei,nlive
  logical :: isringing
- !-- loop over the fragments to evovle their frag clock
- do i=1,ihead
+
+ !-- remove the dead fragments here, never inside the loop
+ call compact_stack()
+ !-- fragments born during this step are evolved from the next step on
+ nlive = ihead
+
+ !-- loop over the fragments to evolve their frag clock
+ do i=1,nlive
     isringing = .false.
-    frag = stack_frag(:,i)
-    mi = frag(imass)
-    dm = xyzhm_ptmass(imacc,frag(icore))
+    frag   = stack_frag(:,i)
+    if (frag(ishare) < epsilon(frag(ishare))) cycle !-- dead fragments
+    icorei = nint(frag(icore))
+    mi = xyzmh_ptmass(4,icorei)
 
-    if (mi < epsilon(mi)) cycle !-- dead fragments
+    frag(iffrate) = ffrate(mi*frag(ishare),frag(ilnR))
 
-    call frag_update_clockrate(dm,frag)
     call frag_clock_tick(dt,frag,isringing)
-
+    stack_frag(:,i) = frag !-- save the updated state of the fragment
 
     if (isringing) then
-
-       !-- split the mass of the parent fragment
-       m1  = 1./(qratio + 1.)*mi
-       m2  = mi - m1
-
-       call new_fragment(ic1,m1,.false.)
-       call new_fragment(ic2,m2,.true.)
-
+       !-- split the mass of the parent fragment: the dominant child (q/(q+1)) takes
+       !   the column of its parent, the satellite (1/(q+1)) is pushed on the stack
+       s1 = frag(ishare)*qratio/(qratio + 1.)
+       s2 = frag(ishare)/(qratio + 1.)
+       k  = i
+       call new_fragment(k,icorei,mi*s1,frag(ilnR),s1)
+       k  = 0
+       call new_fragment(k,icorei,mi*s2,frag(ilnR),s2)
     endif
  enddo
 end subroutine evolve_cascade
@@ -106,13 +113,12 @@ end subroutine evolve_cascade
 !  or start the count for sf_frag == 1
 !+
 !-------------------------------------------------------------------------
-subroutine new_core(i,xyzmh_ptmass,h_acc)
+subroutine new_core(i,xyzmh_ptmass)
  use io,      only:fatal
- use physcon, only:pi
  integer, intent (in)    :: i
- real,    intent (in)    :: h_acc
  real,    intent (inout) :: xyzmh_ptmass(:,:)
- real :: mi
+ real    :: mi
+ integer :: k
 
  if (sf_frag == 1) then
     xyzmh_ptmass(isftype,i) = 1.
@@ -120,7 +126,9 @@ subroutine new_core(i,xyzmh_ptmass,h_acc)
  elseif (sf_frag == 2) then
     ncores = ncores + 1 !-- would have been overflowed in ptmass_create as < nptmass
     mi   = xyzmh_ptmass(4,i)
-    call new_fragment(i,mi,.true.)
+    k    = 0
+    !-- the root fragment: the whole sink, size 2*rsink (its diameter), all of the infall
+    call new_fragment(k,i,mi,log(2.*rsink),1.)
  else
     call fatal('ptmass_frag','wrong type of fragmentation (sf_frag)',i=sf_frag)
  endif
@@ -130,36 +138,101 @@ end subroutine new_core
 
 !-------------------------------------------------------------------------
 !+
-!  push a new fragment onto the stack and set its properties (mass and clock)
+!  set a fragment in column k of the stack (k > 0: overwrite that column,
+!  e.g. a parent replaced by its child; k = 0: push a new column at the end
+!  of the stack, k returns its index) and set its properties
 !+
 !-------------------------------------------------------------------------
-subroutine new_fragment(i,mi,new)
+subroutine new_fragment(k,icorei,mi,lnRi,sharei)
  use random, only:ran2
- integer, intent(in) :: i
- real,    intent(in) :: mi
- logical, intent(in) :: new
- real    :: tff1
- integer :: k
+ use io,     only:fatal
+ integer, intent(inout) :: k
+ integer, intent(in)    :: icorei
+ real,    intent(in)    :: mi,lnRi,sharei
 
- if (new) then !-- if new spawn at the end of the stack
+ if (k == 0) then !-- spawn at the end of the stack
+    ihead  = ihead + 1
     nfrags = nfrags + 1
-    if (nfrags > maxfrag) call fatal('ptmass_frag','fragment number overflowed the queue capacity')
-    ihead = ihead + 1
-    if (ihead > maxfrag) call compact_stack() !-- lack of space in the stack: stream compaction
-    k=ihead
- else !-- parent replaced by one of its chlid
-    k=i
+    if (ihead > maxfrag) call fatal('ptmass_frag','fragment number overflowed the queue capacity')
+    k      = ihead
  endif
 
- tff1 = 1./sqrt((4*pi**2*frag(iradius)**3)/(8.*frag(imass)))
-
- stack_frag(ihead,imass)   = mi                   !-- set fragment mass (if neg fragment dead)
- stack_frag(ihead,ialarm)  = -log(ran2(iseed_sf)) !-- set clock alarm
- stack_frag(ihead,iclock)  = 0.                   !-- init clock to zero
- stack_frag(ihead,iffrate) = -tff1                !-- set freefall rate
- stack_frag(ihead,icore)   = i                    !-- set sink id
+ stack_frag(ilnR,k)    = lnRi                 !-- log of the fragment size
+ stack_frag(ishare,k)  = sharei               !-- share of the sink infall
+ stack_frag(ialarm,k)  = -log(ran2(iseed_sf)) !-- clock alarm
+ stack_frag(iclock,k)  = 0.                   !-- clock starts at zero
+ stack_frag(iffrate,k) = ffrate(mi,lnRi)      !-- freefall (contraction) rate
+ stack_frag(icore,k)   = real(icorei)         !-- id of the sink (core) the fragment lives in
 
 end subroutine new_fragment
+
+!-------------------------------------------------------------------------
+!+
+!  freefall (contraction) rate dlnR/dt = 1/t_ff of a fragment of mass mi
+!  and size R = exp(lnRi): t_ff = sqrt(3 pi/(32 G rho)), rho = mi/R^3,
+!  R being the side of a cube, the convention of the fragmentation rate
+!  phi(R) (Thomasson et al. 2024, eq. 31; Hennebelle & Chabrier 2008)
+!+
+!-------------------------------------------------------------------------
+real function ffrate(mi,lnRi)
+ use physcon, only:pi
+ real, intent(in) :: mi,lnRi
+
+ ffrate = sqrt(32.*mi/(3.*pi))*exp(-1.5*lnRi)
+
+end function ffrate
+
+!-------------------------------------------------------------------------
+!+
+!  stream compaction of the stack: move the living fragments to the first
+!  columns, in their order, and reset the head of the stack. Must not be
+!  called while looping over the stack (the columns are shifted).
+!+
+!-------------------------------------------------------------------------
+subroutine compact_stack()
+ integer :: j,k
+
+ k = 0
+ do j=1,ihead
+    if (stack_frag(ishare,j) > epsilon(stack_frag(ishare,j))) then
+       k = k + 1
+       if (k /= j) stack_frag(:,k) = stack_frag(:,j)
+    endif
+ enddo
+ if (k < ihead) stack_frag(:,k+1:ihead) = 0.
+ ihead  = k
+ nfrags = k
+
+end subroutine compact_stack
+
+!-------------------------------------------------------------------------
+!+
+!  allocate the stack of fragments (sf_frag == 2)
+!+
+!-------------------------------------------------------------------------
+subroutine allocate_frag()
+ use allocutils, only:allocate_array
+
+ if (maxfrag <= 0) maxfrag = maxptmass
+ call allocate_array('stack_frag',stack_frag,fragdim,maxfrag)
+ stack_frag = 0.
+ ihead  = 0
+ nfrags = 0
+
+end subroutine allocate_frag
+
+!-------------------------------------------------------------------------
+!+
+!  deallocate the stack of fragments
+!+
+!-------------------------------------------------------------------------
+subroutine deallocate_frag()
+
+ if (allocated(stack_frag)) deallocate(stack_frag)
+ ihead  = 0
+ nfrags = 0
+
+end subroutine deallocate_frag
 !-------------------------------------------------------------------------
 !+
 !  Compute one tick of the fragmentation integral
@@ -169,35 +242,25 @@ subroutine frag_clock_tick(dt,frag,isringing)
  real,    intent(in)    :: dt
  real,    intent(inout) :: frag(:)
  logical, intent(inout) :: isringing
- real    :: deltaR
+ real    :: deltalnR
  integer :: i,isteps
+ real    :: dlnR
 
- deltaR = frag(iffrate)*dt
+
+ dlnR = 0.02
+ deltalnR = frag(iffrate)*dt
+ isteps = max(1,nint(deltalnR/dlnR))
+ dlnR = deltalnR/isteps
  do i=1,isteps
-    frag(iclock)  = frag(iclock)  + dR*phi_lut(frag(iradius))
-    frag(iradius) = frag(iradius) + dR
+    frag(iclock)  = frag(iclock)  + dlnR*phi_lut(frag(ilnR))
+    frag(ilnR)    = frag(ilnR)    - dlnR
+    if (frag(iclock) >= frag(ialarm)) then
+       isringing = .true.
+       exit
+    endif
  enddo
- isringing = .false.
- if (frag(iclock) > frag(ialarm)) isringing = .true.
 
 end subroutine frag_clock_tick
-
-!-------------------------------------------------------------------------
-!+
-!  update mass of the fragment and the corresponding clock rate
-!+
-!-------------------------------------------------------------------------
-subroutine frag_update_clockrate(dm,frag)
- use physcon, only:pi
- real, intent(in)    :: dm
- real, intent(inout) :: frag(:)
-
- !-- update mass before computing the new rate
- frag(imass) = frag(imass) + dm*frag(ishare)
- !-- share could be updated if not fixed (for now fixed)
- frag(iffrate) = 1./sqrt((4*pi**2*frag(iradius)**3)/(8.*frag(imass)))
-
-end subroutine frag_update_clockrate
 
 !-------------------------------------------------------------------------
 !+
