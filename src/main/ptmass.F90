@@ -1941,14 +1941,18 @@ end subroutine set_integration_precision
 !+
 !-----------------------------------------------------------------------
 subroutine init_ptmass(nptmass,logfile)
- use ptmass_frag, only:allocate_frag,sf_frag
+ use ptmass_frag, only:allocate_frag,init_frag,sf_frag
  integer,          intent(in) :: nptmass
  character(len=*), intent(in) :: logfile
  integer                      :: i,idot
  character(len=150)           :: filename
 
- !-- stack of the fragments inside the cores (needed on every thread)
- if (icreate_sinks == 2 .and. sf_frag == 2) call allocate_frag()
+ !-- stack of the fragments inside the cores and table of the fragmentation
+ !   rate, started at the density of sink creation (needed on every thread)
+ if (icreate_sinks == 2 .and. sf_frag == 2) then
+    call allocate_frag()
+    call init_frag(rho_crit_cgs,h_acc)
+ endif
 
  if (.not. write_files) return
  if (id /= master) return ! only do this on master thread
@@ -2191,6 +2195,8 @@ subroutine write_options_ptmass(iunit)
  use infile_utils, only:write_inopt
  use subgroup,     only:r_neigh
  use dim,          only:use_sinktree
+ use ptmass_frag,  only:tmax_acc,tseeds,iseed_sf,n_max,merge_release_sort,sf_frag,rcut_frag,&
+                         v0_larson,eta_larson
  integer, intent(in) :: iunit
 
  write(iunit,"(/,a)") '# options controlling sink particles'
@@ -2208,6 +2214,12 @@ subroutine write_options_ptmass(iunit)
           call write_inopt(iseed_sf, "iseed_sf", "Initial radom seed for star formation scheme", iunit)
           call write_inopt(n_max, "n_max","Maximum number of seeds in one sink core",iunit)
           call write_inopt(merge_release_sort,"merge_release_sort","Sort masses during release of stars (Sink merge)",iunit)
+          call write_inopt(sf_frag,"sf_frag","fragmentation in cores (1: n_max seeds, 2: hierarchical cascade)",iunit)
+          if (sf_frag == 2) then
+             call write_inopt(rcut_frag,"rcut_frag","no core fragmentation below this size (au)",iunit)
+             call write_inopt(v0_larson,"v0_larson","turbulent velocity at 1 pc in the cores (km/s)",iunit)
+             call write_inopt(eta_larson,"eta_larson","exponent of the size-velocity relation in the cores",iunit)
+          endif
        endif
        if (f_crit_override > 0. .or. l_crit_override) then
           call write_inopt(f_crit_override,'f_crit_override' ,'unconditional sink formation if rho > f_crit_override*rho_crit',&
@@ -2242,6 +2254,8 @@ subroutine read_options_ptmass(db,nerr)
  use subgroup,     only:r_neigh
  use dim,          only:use_sinktree
  use infile_utils, only:inopts,read_inopt
+ use ptmass_frag,  only:tmax_acc,tseeds,iseed_sf,n_max,merge_release_sort,sf_frag,rcut_frag,&
+                         v0_larson,eta_larson
  type(inopts), intent(inout) :: db(:)
  integer,      intent(inout) :: nerr
  character(len=*), parameter :: label = 'read_infile'
@@ -2262,6 +2276,10 @@ subroutine read_options_ptmass(db,nerr)
  call read_inopt(tseeds,'tseeds',db,errcount=nerr,min=0.,default=tseeds)
  call read_inopt(iseed_sf,'iseed_sf',db,errcount=nerr,default=iseed_sf)
  call read_inopt(n_max,'n_max',db,errcount=nerr,min=0,default=n_max)
+ call read_inopt(sf_frag,'sf_frag',db,errcount=nerr,min=1,max=2,default=sf_frag)
+ call read_inopt(rcut_frag,'rcut_frag',db,errcount=nerr,min=0.,default=rcut_frag)
+ call read_inopt(v0_larson,'v0_larson',db,errcount=nerr,min=0.,default=v0_larson)
+ call read_inopt(eta_larson,'eta_larson',db,errcount=nerr,min=0.,max=1.,default=eta_larson)
  call read_inopt(use_regnbody,'use_regnbody',db,errcount=nerr,default=use_regnbody)
  call read_inopt(r_neigh,'r_neigh',db,errcount=nerr,default=r_neigh)
  call read_inopt(use_sinktree,'use_sinktree',db,errcount=nerr,default=use_sinktree)

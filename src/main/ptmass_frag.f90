@@ -25,7 +25,7 @@ module ptmass_frag
 
  public :: ptmass_create_seeds,ptmass_create_stars
  public :: ptmass_check_stars,ptmass_merge_release,new_core
- public :: allocate_frag,deallocate_frag
+ public :: allocate_frag,deallocate_frag,init_frag
 
  private
  integer, public :: sf_frag=1                 ! fragmentation flag
@@ -40,9 +40,28 @@ module ptmass_frag
 ! settings controlling sf_frag == 2
  real, public :: rsink
  real, public :: rstop
+ real         :: lnRstop                ! log of the scale where the fragments collapse (code units)
  real, public :: qratio
+ real, public :: rcut_frag = 100.       ! R_cut [au]: no core fragmentation below (disc fragmentation scales)
 
- real,   allocatable :: phi_lut(:)      ! frag rate look up table (only depend on local condition: rho and R)
+! physics of the fragmentation rate phi(R) and of the bound mass m_c(R)
+! (Thomasson et al. 2024, eqs. 29-37; Hennebelle & Chabrier 2008, eq. 31), cgs
+ real :: T_frag     = 10.               ! gas temperature [K]
+ real :: mu_frag    = 2.35              ! mean molecular weight
+ real, public :: v0_larson  = 1.1       ! turbulent velocity at 1 pc [km/s] (Larson 1981)
+ real, public :: eta_larson = 0.38      ! V_rms ~ R^eta_larson
+ real :: b2_frag    = 0.25              ! b^2: width of the log-normal density PDF
+ real :: vA_frag    = 0.                ! Alfven speed [km/s] (B ~ rho^1/2: constant)
+ real :: rho_L      = 1.e-13            ! density of the opacity limit [g/cm^3]
+ real :: gamma_L    = 5./3.             ! adiabatic index above rho_L
+
+! look-up table of phi(lnR), uniform in lnR (code units) from lnR_lut0 downwards
+ real,   allocatable :: phi_lut(:)
+ real,   parameter   :: dlnR_lut = 0.01
+ real,   parameter   :: s2_floor = 1.e-6  ! floor on the width (sigma^2) of the density PDF
+ real,   parameter   :: rend_lut = 1.   ! [au] bottom of the table
+ integer             :: nlut     = 0
+ real                :: lnR_lut0 = 0.
  real,   allocatable :: stack_frag(:,:) ! stack of the fragments (fragdim,maxfrag), one column per fragment;
  ! dead fragments (share == 0) are removed by compact_stack,
  integer             :: ihead = 0       ! last occupied column of the stack
@@ -52,8 +71,9 @@ module ptmass_frag
  integer             :: ialarm  = 3
  integer             :: ishare  = 4
  integer             :: iffrate = 5
- integer             :: icore   = 6
- integer             :: fragdim = 6
+ integer             :: istate  = 6
+ integer             :: icore   = 7
+ integer             :: fragdim = 7
 
 
  integer             :: ncores
@@ -72,9 +92,9 @@ contains
 subroutine evolve_cascade(dt,xyzmh_ptmass)
  real, intent(in) :: dt,xyzmh_ptmass(:,:)
  real    :: mi,frag(fragdim)
- real    :: s1,s2
- integer :: i,k,icorei,nlive
- logical :: isringing
+ real    :: s1,s2,mc
+ integer :: i,k,icorei,nlive,fstate
+ logical :: isringing,abortf
 
  !-- remove the dead fragments here, never inside the loop
  call compact_stack()
@@ -89,23 +109,79 @@ subroutine evolve_cascade(dt,xyzmh_ptmass)
     icorei = nint(frag(icore))
     mi = xyzmh_ptmass(4,icorei)
 
+    !-- potential update of the share here if necessary
     frag(iffrate) = ffrate(mi*frag(ishare),frag(ilnR))
 
-    call frag_clock_tick(dt,frag,isringing)
+    !-- check state of the fragment
+    fstate = nint(frag(istate))
+
+    if (fstate == 0) call frag_clock_tick(dt,frag,isringing)
+
     stack_frag(:,i) = frag !-- save the updated state of the fragment
 
     if (isringing) then
+       !-- compute critical bound mass for fragment at lnR
+       call compute_bound_mass(mc,frag(ilnR))
        !-- split the mass of the parent fragment: the dominant child (q/(q+1)) takes
        !   the column of its parent, the satellite (1/(q+1)) is pushed on the stack
+       !   qratio could be set fixed or randomly drawn
        s1 = frag(ishare)*qratio/(qratio + 1.)
        s2 = frag(ishare)/(qratio + 1.)
+
        k  = i
-       call new_fragment(k,icorei,mi*s1,frag(ilnR),s1)
-       k  = 0
-       call new_fragment(k,icorei,mi*s2,frag(ilnR),s2)
+       abortf = .false.
+       if (mi*s1 > mc) then
+          if (mi*s2 > mc) then
+             call new_fragment(k,icorei,mi*s1,frag(ilnR),s1)
+             k  = 0
+             call new_fragment(k,icorei,mi*s2,frag(ilnR),s2)
+          else
+             abortf = .true.
+          endif
+       else
+          abortf = .true.
+       endif
+
+       if (abortf) call new_fragment(k,icorei,mi*frag(ishare),frag(ilnR),frag(ishare))
+
     endif
  enddo
 end subroutine evolve_cascade
+
+!-------------------------------------------------------------------------
+!+
+!  Compute one tick of the fragmentation integral
+!+
+!-------------------------------------------------------------------------
+subroutine frag_clock_tick(dt,frag,isringing)
+ real,    intent(in)    :: dt
+ real,    intent(inout) :: frag(:)
+ logical, intent(inout) :: isringing
+ real    :: deltalnR
+ integer :: i,isteps
+ real    :: dlnR
+
+
+ dlnR = 0.02
+ deltalnR = frag(iffrate)*dt
+ isteps = max(1,nint(deltalnR/dlnR))
+ dlnR = deltalnR/isteps
+ do i=1,isteps
+    frag(iclock)  = frag(iclock)  + dlnR*phi_at(frag(ilnR))
+    frag(ilnR)    = frag(ilnR)    - dlnR
+    !-- if bellow rstop the fragment stop ticking its clock and is consider collapsed
+    if (frag(ilnR) <= lnRstop) then
+       frag(istate) = 1.
+       exit
+    endif
+    !-- if reaching the alarm : ring !
+    if (frag(iclock) >= frag(ialarm)) then
+       isringing = .true.
+       exit
+    endif
+ enddo
+
+end subroutine frag_clock_tick
 
 !-------------------------------------------------------------------------
 !+
@@ -154,7 +230,7 @@ subroutine new_fragment(k,icorei,mi,lnRi,sharei)
     ihead  = ihead + 1
     nfrags = nfrags + 1
     if (ihead > maxfrag) call fatal('ptmass_frag','fragment number overflowed the queue capacity')
-    k      = ihead
+    k = ihead
  endif
 
  stack_frag(ilnR,k)    = lnRi                 !-- log of the fragment size
@@ -162,6 +238,7 @@ subroutine new_fragment(k,icorei,mi,lnRi,sharei)
  stack_frag(ialarm,k)  = -log(ran2(iseed_sf)) !-- clock alarm
  stack_frag(iclock,k)  = 0.                   !-- clock starts at zero
  stack_frag(iffrate,k) = ffrate(mi,lnRi)      !-- freefall (contraction) rate
+ stack_frag(istate,k)  = 0.                   !-- state (0. : collapsing, 1 : collapsed)
  stack_frag(icore,k)   = real(icorei)         !-- id of the sink (core) the fragment lives in
 
 end subroutine new_fragment
@@ -229,38 +306,224 @@ end subroutine allocate_frag
 subroutine deallocate_frag()
 
  if (allocated(stack_frag)) deallocate(stack_frag)
+ if (allocated(phi_lut))    deallocate(phi_lut)
  ihead  = 0
  nfrags = 0
+ nlut   = 0
 
 end subroutine deallocate_frag
+
 !-------------------------------------------------------------------------
 !+
-!  Compute one tick of the fragmentation integral
+!  build the look-up table of the fragmentation rate phi(lnR) (code units),
+!  and the scale lnRstop where the fragments collapse.
+!  Mean field of Thomasson et al. (2024), eq. 37 with xi = 0: the fragments
+!  have a mean mass m at size R (R: side of a cube), starting at the top of
+!  the cascade (the sink diameter) with the density of the gas entering the
+!  sink (rho0); phi is the same for every core and every fragment.
+!  phi = 0 below R_cut; lnRstop is the last scale where phi > 0.05 (opacity
+!  limit), or R_cut if larger.
 !+
 !-------------------------------------------------------------------------
-subroutine frag_clock_tick(dt,frag,isringing)
- real,    intent(in)    :: dt
- real,    intent(inout) :: frag(:)
- logical, intent(inout) :: isringing
- real    :: deltalnR
- integer :: i,isteps
- real    :: dlnR
+subroutine init_frag(rho0_cgs,hacc)
+ use allocutils, only:allocate_array
+ use units,      only:udist,umass
+ use physcon,    only:au,solarm
+ use io,         only:iprint,iverbose,fatal
+ real, intent(in) :: rho0_cgs,hacc
+ real    :: R,m,phii,lnRstop_lut,mc
+ integer :: i
 
+ rsink    = hacc
+ lnR_lut0 = log(2.*rsink)
+ nlut     = int((lnR_lut0 - log(rend_lut*au/udist))/dlnR_lut) + 1
+ if (nlut < 2) call fatal('ptmass_frag','sink diameter below the bottom of the phi table (rend_lut)')
+ if (allocated(phi_lut)) deallocate(phi_lut)
+ call allocate_array('phi_lut',phi_lut,nlut)
 
- dlnR = 0.02
- deltalnR = frag(iffrate)*dt
- isteps = max(1,nint(deltalnR/dlnR))
- dlnR = deltalnR/isteps
- do i=1,isteps
-    frag(iclock)  = frag(iclock)  + dlnR*phi_lut(frag(ilnR))
-    frag(ilnR)    = frag(ilnR)    - dlnR
-    if (frag(iclock) >= frag(ialarm)) then
-       isringing = .true.
-       exit
-    endif
+ R = exp(lnR_lut0)*udist     !-- cgs from here
+ m = rho0_cgs*R**3
+ lnRstop_lut = lnR_lut0
+ do i=1,nlut
+    phii = 0.
+    if (R > rcut_frag*au) phii = phi_mf(R,m/R**3,dlnR_lut)
+    phi_lut(i) = phii
+    if (phii > 0.05) lnRstop_lut = lnR_lut0 - (i-1)*dlnR_lut
+    m = m*exp(-phii*dlnR_lut)  !-- mean mass of the fragments
+    R = R*exp(-dlnR_lut)
  enddo
 
-end subroutine frag_clock_tick
+ lnRstop = lnRstop_lut
+ if (rcut_frag > 0.) lnRstop = max(lnRstop,log(rcut_frag*au/udist))
+
+ if (iverbose > 1) then
+    write(iprint,"(a,es10.3,a,f8.1,a,f8.1,a)") ' ptmass_frag: phi table from rho0 = ',rho0_cgs, &
+         ' g/cm^3, top ',exp(lnR_lut0)*udist/au,' au, R_stop ',exp(lnRstop)*udist/au,' au'
+    write(iprint,"(a)") '   R [au]       phi    m_c [Msun]'
+    do i=1,nlut,50
+       call compute_bound_mass(mc,lnR_lut0 - (i-1)*dlnR_lut)
+       write(iprint,"(1x,f10.1,f10.3,es12.3)") exp(lnR_lut0 - (i-1)*dlnR_lut)*udist/au,phi_lut(i),mc*umass/solarm
+    enddo
+ endif
+
+end subroutine init_frag
+
+!-------------------------------------------------------------------------
+!+
+!  fragmentation rate at lnR (code units), linear interpolation in the table
+!+
+!-------------------------------------------------------------------------
+real function phi_at(lnR)
+ real, intent(in) :: lnR
+ real    :: x,w
+ integer :: i
+
+ x = (lnR_lut0 - lnR)/dlnR_lut + 1.
+ if (x <= 1.) then
+    phi_at = phi_lut(1)
+ elseif (x >= real(nlut)) then
+    phi_at = phi_lut(nlut)
+ else
+    i = int(x)
+    w = x - real(i)
+    phi_at = (1. - w)*phi_lut(i) + w*phi_lut(i+1)
+ endif
+
+end function phi_at
+
+!-------------------------------------------------------------------------
+!+
+!  bound (critical) mass at lnR (code units): the threshold of eq. 31 of
+!  Hennebelle & Chabrier (2008) as a mass, m_c = rho_c R^3 with
+!  rho_c = pi^(5/3)/6^(2/3) S/(3 G R^2), S the support term (gas at T_frag)
+!+
+!-------------------------------------------------------------------------
+subroutine compute_bound_mass(mc,lnR)
+ use units,   only:udist,umass
+ use physcon, only:pi,gg
+ real, intent(out) :: mc
+ real, intent(in)  :: lnR
+ real :: R
+
+ R  = exp(lnR)*udist
+ mc = pi**(5./3.)/6.**(2./3.)*support_term(R,0.)*R/(3.*gg)/umass
+
+end subroutine compute_bound_mass
+
+!-------------------------------------------------------------------------
+!+
+!  support against collapse at size R [cm] and density rho [g/cm^3] (cgs):
+!  thermal (3 cs^2), turbulent (V_rms^2, Larson) and magnetic (vA^2/2)
+!+
+!-------------------------------------------------------------------------
+real function support_term(R,rho)
+ use physcon, only:km
+ real, intent(in) :: R,rho
+
+ support_term = 3.*cs2_frag(rho) + vrms2_frag(R) + 0.5*(vA_frag*km)**2
+
+end function support_term
+
+!-------------------------------------------------------------------------
+!+
+!  squared sound speed [cgs] at density rho: T_frag, adiabatic above rho_L
+!+
+!-------------------------------------------------------------------------
+real function cs2_frag(rho)
+ use physcon, only:kboltz,mass_proton_cgs
+ real, intent(in) :: rho
+
+ cs2_frag = kboltz*T_frag*(1. + (rho/rho_L)**(gamma_L - 1.))/(mu_frag*mass_proton_cgs)
+
+end function cs2_frag
+
+!-------------------------------------------------------------------------
+!+
+!  squared turbulent velocity [cgs] at size R [cm] (Larson 1981)
+!+
+!-------------------------------------------------------------------------
+real function vrms2_frag(R)
+ use physcon, only:km,pc
+ real, intent(in) :: R
+
+ vrms2_frag = (v0_larson*km*(R/pc)**eta_larson)**2
+
+end function vrms2_frag
+
+!-------------------------------------------------------------------------
+!+
+!  ln P(delta >= delta_c) at size R and mean density rho (cgs): log-normal
+!  density PDF (Thomasson et al. 2024, eqs. 29-32), width reduced by the
+!  magnetic field (Molina et al. 2012, eq. 20)
+!+
+!-------------------------------------------------------------------------
+real function ln_p(R,rho)
+ use physcon, only:pi,gg,km
+ real, intent(in) :: R,rho
+ real :: cs2,va2,fb,s2,dc,x
+
+ cs2 = cs2_frag(rho)
+ va2 = (vA_frag*km)**2
+ fb  = 1.
+ if (va2 > 0.) fb = (2.*cs2/va2)/(2.*cs2/va2 + 1.)
+ s2  = log(1. + b2_frag*vrms2_frag(R)/cs2*fb)
+ !-- floor on the width: without turbulence the PDF is a step function and phi
+ !   is undefined (the formalism needs density fluctuations)
+ s2  = max(s2,s2_floor)
+ dc  = log(pi**(5./3.)/6.**(2./3.)*support_term(R,rho)/(3.*gg*R*R*rho))
+ x   = (dc + 0.5*s2)/sqrt(2.*s2)
+ if (x < 0.) then
+    ln_p = log(0.5*erfc(x))
+ else
+    ln_p = log(0.5*erfc_scaled(x)) - x*x  !-- no underflow at large x
+ endif
+
+end function ln_p
+
+!-------------------------------------------------------------------------
+!+
+!  mean-field fragmentation rate at size R and mean density rho (cgs) over
+!  a step h in lnR: phi = 3 - dlnP/dlnR with dln rho/dlnR = phi - 3 over the
+!  step (eqs. 36-37, xi = 0), solved by bisection in [0,3]
+!+
+!-------------------------------------------------------------------------
+real function phi_mf(R,rho,h)
+ real, intent(in) :: R,rho,h
+ real    :: l1,lo,hi,mid
+ integer :: it
+
+ l1 = ln_p(R,rho)
+ lo = 0.
+ hi = 3.
+ if (phi_residual(lo,R,rho,h,l1) <= 0.) then
+    phi_mf = lo
+ elseif (phi_residual(hi,R,rho,h,l1) >= 0.) then
+    phi_mf = hi
+ else
+    do it=1,40
+       mid = 0.5*(lo + hi)
+       if (phi_residual(mid,R,rho,h,l1) > 0.) then
+          lo = mid
+       else
+          hi = mid
+       endif
+    enddo
+    phi_mf = 0.5*(lo + hi)
+ endif
+
+end function phi_mf
+
+!-------------------------------------------------------------------------
+!+
+!  residual of phi = 3 - dlnP/dlnR for a trial phi (see phi_mf)
+!+
+!-------------------------------------------------------------------------
+real function phi_residual(ph,R,rho,h,l1)
+ real, intent(in) :: ph,R,rho,h,l1
+
+ phi_residual = 3. - (l1 - ln_p(R*exp(-h),rho*exp((3. - ph)*h)))/h - ph
+
+end function phi_residual
 
 !-------------------------------------------------------------------------
 !+
